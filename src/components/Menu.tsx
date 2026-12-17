@@ -7,6 +7,7 @@ import { useStore } from '../store';
 import { dueCodes, loadDeck, removeCard } from '../review';
 import { CountryList, PickerTabs, ReviewList } from './CountryPicker';
 import { RegionPicker, type PickerHandle } from './RegionPicker';
+import { ScoresPanel } from './Scores';
 import { Settings } from './Settings';
 import { Badge, MODES, Segmented } from './shared';
 import { dailyStreak, loadRun, themeFor, todayNumber, untilNext } from '../daily';
@@ -100,6 +101,7 @@ export function Menu() {
           items={[
             { id: 'daily' as const, label: 'Daily' },
             { id: 'learn' as const, label: 'Learn' },
+            { id: 'scores' as const, label: 'Scores' },
           ]}
           value={section}
           onChange={(id) => {
@@ -110,6 +112,13 @@ export function Menu() {
 
         {section === 'daily' ? (
           <DailyPanel />
+        ) : section === 'scores' ? (
+          <ScoresPanel
+            onPlay={() => {
+              sfx.click();
+              useStore.getState().startDaily();
+            }}
+          />
         ) : (
           <>
             <section className="menu-section game-section" aria-labelledby="game-label">
