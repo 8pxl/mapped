@@ -4,6 +4,7 @@ import { isMuted, setMuted, sfx } from './audio';
 import { countriesFor, countryByCode, type Country } from './data';
 import { Game, isComboMilestone, parseMode, saveBest, shuffle, type Mode, type Outcome } from './game';
 import type { MapView, Paint, PickEvent } from './map';
+import { addToHistory } from './history';
 import { readPref, writePref } from './prefs';
 import { dueCodes, loadDeck, recordOutcome } from './review';
 import { parseChallenge, type Challenge } from './share';
@@ -43,8 +44,8 @@ export interface Session {
   resultsOpen: boolean;
 }
 
-/** The menu's two halves: the daily puzzle, or the learning games. */
-export type Section = 'daily' | 'learn';
+/** The menu's sections: the daily puzzle, the learning games, or past scores. */
+export type Section = 'daily' | 'learn' | 'scores';
 
 /** How the menu picks what to play: continents on the map, a hand-picked list, or the review deck. */
 export type PickerTab = 'map' | 'custom' | 'review';
@@ -157,6 +158,18 @@ export const useStore = create<State>()((set, get) => {
     sfx.finish();
     if (s.daily?.first) saveRun(s.daily.n, { time: g.elapsed, misses: g.misses });
     const record = !s.daily && s.ranked && saveBest(g.mode, g.region, { score: g.finalScore, time: g.elapsed });
+    addToHistory({
+      at: Date.now(),
+      mode: g.mode,
+      region: g.region,
+      name: s.def.name,
+      score: g.finalScore,
+      time: g.elapsed,
+      count: g.pool.length,
+      ranked: s.ranked,
+      ...(record && { record }),
+      ...(s.daily && { daily: s.daily.n, misses: g.misses }),
+    });
     patchSession({ finished: true, record });
     setTimeout(() => {
       if (get().session?.game === g) patchSession({ resultsOpen: true });
@@ -173,7 +186,7 @@ export const useStore = create<State>()((set, get) => {
     hints: readPref('hints') === '1',
     selection: savedSelection(),
     picker: (['map', 'custom', 'review'] as const).find((t) => t === readPref('picker')) ?? 'map',
-    section: readPref('section') === 'learn' ? 'learn' : 'daily',
+    section: (['learn', 'scores'] as const).find((x) => x === readPref('section')) ?? 'daily',
     custom: readPref('custom').split(',').filter((c) => countryByCode.has(c)),
     muted: isMuted(),
     screen: 'menu',
