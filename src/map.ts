@@ -51,10 +51,11 @@ const TINY_SHARE = 0.0065;
 /** How long the map's size must hold still before it is redrawn for the new size. */
 const RESIZE_SETTLE_MS = 150;
 /**
- * How long the view must stay still before a gesture's last position is drawn for real. Wheel and trackpad events
- * carry no end, so this is when they count as finished; drags, pinches and transitions end sooner, on release.
+ * Wheel and trackpad events carry no end, so a burst of them counts as finished once this many frames pass without
+ * one (about 160 ms at 60 Hz). Frames rather than milliseconds: a device slow to draw them waits proportionally
+ * longer instead of drawing for real between two events. Drags, pinches and transitions end on release.
  */
-const GESTURE_SETTLE_MS = 160;
+const WHEEL_SETTLE_FRAMES = 10;
 
 export type Paint = 'c1' | 'c2' | 'c3' | 'missed';
 
@@ -122,8 +123,9 @@ export class MapView {
   /** The CSS transform on the SVG while a gesture is composited, else null. */
   private composite: { k: number; x: number; y: number } | null = null;
   private settled = true;
-  private settling = 0;
   private wheeling = false;
+  private wheelIdle = 0;
+  private wheelWatch = 0;
   private zoomer: ZoomBehavior<HTMLElement, unknown>;
   /** The zoom listens on the host, not the SVG: the SVG's CSS transform must not move the pointer it reads. */
   private sel: Selection<HTMLElement, unknown, null, undefined>;
@@ -192,7 +194,7 @@ export class MapView {
   destroy() {
     this.resizer.disconnect();
     clearTimeout(this.resizing);
-    clearTimeout(this.settling);
+    cancelAnimationFrame(this.wheelWatch);
     cancelAnimationFrame(this.frame);
     this.svg.remove();
   }
@@ -521,17 +523,22 @@ export class MapView {
   private applyTransform(t: ZoomTransform) {
     this.transform = t;
     this.settled = false;
-    clearTimeout(this.settling);
-    this.settling = window.setTimeout(() => this.settle(), GESTURE_SETTLE_MS);
     if (!this.frame) this.frame = requestAnimationFrame(() => this.drawTransform());
   }
 
   /** The gesture is over: draw its last position into the SVG on the next frame. */
   private settle() {
-    clearTimeout(this.settling);
+    cancelAnimationFrame(this.wheelWatch);
+    this.wheelWatch = 0;
     this.settled = true;
     if (!this.frame) this.frame = requestAnimationFrame(() => this.drawTransform());
   }
+
+  /** Counts frames without wheel input, then settles. */
+  private watchWheel = () => {
+    if (++this.wheelIdle >= WHEEL_SETTLE_FRAMES) this.settle();
+    else this.wheelWatch = requestAnimationFrame(this.watchWheel);
+  };
 
   private drawTransform() {
     this.frame = 0;
@@ -645,6 +652,8 @@ export class MapView {
       this.zoomer.translateBy(this.sel, (-e.deltaX * unit) / k, (-e.deltaY * unit) / k);
     }
     this.wheeling = false;
+    this.wheelIdle = 0;
+    if (!this.wheelWatch) this.wheelWatch = requestAnimationFrame(this.watchWheel);
   }
 
   private elementsFor(code: string): Element[] {
