@@ -5,7 +5,11 @@ import type { Shape } from './data';
 type Point = [number, number];
 export type Box = [Point, Point];
 
-/** Everything about a map's drawing that depends only on its projection. */
+/**
+ * Everything about a map's drawing that depends only on its projection's type, rotation and clip, not on its fitted
+ * scale and offset: fitting a region to another size is a uniform scale and a shift (see fitOf), so one drawing
+ * serves every size. Coordinates are in the drawing's own projected space.
+ */
 export interface Drawn {
   /** The scale and offset of the projection it was drawn with. */
   scale: number;
@@ -29,6 +33,27 @@ export interface SiteRing {
   shape: Shape;
   pts: Float64Array;
 }
+
+/** Maps drawing coordinates to the map's: [x + k·px, y + k·py]. */
+export interface Fit {
+  k: number;
+  x: number;
+  y: number;
+}
+
+/** Identifies what a drawing depends on: d3 projections are fixed by their type (one per region), rotation and clip. */
+export const drawingKey = (regionId: string, p: GeoProjection) => [regionId, p.rotate(), p.clipAngle(), p.precision()].join('|');
+
+/** How to place a drawing made with another fit of the same projection. */
+export function fitOf(drawn: Drawn, p: GeoProjection): Fit {
+  const k = p.scale() / drawn.scale;
+  const [tx, ty] = p.translate();
+  return { k, x: tx - k * drawn.translate[0], y: ty - k * drawn.translate[1] };
+}
+
+export const applyFit = (f: Fit, [x, y]: Point): Point => [f.x + f.k * x, f.y + f.k * y];
+export const fitBox = (f: Fit, [a, b]: Box): Box => [applyFit(f, a), applyFit(f, b)];
+export const isIdentity = (f: Fit) => f.k === 1 && f.x === 0 && f.y === 0;
 
 export const sizeOf = ([[x0, y0], [x1, y1]]: Box) => Math.max(x1 - x0, y1 - y0);
 
