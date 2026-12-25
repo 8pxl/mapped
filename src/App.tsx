@@ -1,4 +1,4 @@
-import { Component, lazy, Suspense, useEffect, type ReactNode } from 'react';
+import { Component, lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from 'react';
 import { Menu } from './components/Menu';
 import { useStore } from './store';
 
@@ -48,7 +48,9 @@ async function loadPlay() {
   }
 }
 
-const Play = lazy(() => loadPlay().then((m) => ({ default: m.Play })));
+/** React.lazy keeps a failed load, so trying again needs a new one. Shared so a later round doesn't load it again. */
+const lazyPlay = () => lazy(() => loadPlay().then((m) => ({ default: m.Play })));
+let Play = lazyPlay();
 
 /** Shown while the play screen's code downloads. Matches the splash in index.html. */
 function Loading() {
@@ -65,23 +67,55 @@ function Loading() {
   );
 }
 
-/** If the play screen can't load at all (offline, or still failing after the reload), say so instead of a blank page. */
-class LoadFailed extends Component<{ children: ReactNode }, { failed: boolean }> {
+/**
+ * If the play screen can't load (offline, or still failing after the reload), say so instead of a blank page, and
+ * try again when asked or when the connection comes back.
+ */
+class LoadFailed extends Component<{ onRetry: () => void; children: ReactNode }, { failed: boolean }> {
   state = { failed: false };
   static getDerivedStateFromError() {
     return { failed: true };
+  }
+  retry = () => {
+    this.props.onRetry();
+    this.setState({ failed: false });
+  };
+  componentDidMount() {
+    this.componentDidUpdate();
+  }
+  componentDidUpdate() {
+    if (this.state.failed) window.addEventListener('online', this.retry);
+    else window.removeEventListener('online', this.retry);
+  }
+  componentWillUnmount() {
+    window.removeEventListener('online', this.retry);
   }
   render() {
     if (!this.state.failed) return this.props.children;
     return (
       <div className="boot" role="alert">
         <span>Couldn’t load the map. Check your connection.</span>
-        <button className="btn" onClick={() => location.reload()}>
+        <button className="btn" onClick={this.retry}>
           Try again
         </button>
       </div>
     );
   }
+}
+
+function PlayScreen() {
+  const [Screen, setScreen] = useState(() => Play);
+  const retry = useCallback(() => {
+    Play = lazyPlay();
+    setScreen(() => Play);
+  }, []);
+  return (
+    <LoadFailed onRetry={retry}>
+      <Suspense fallback={<Loading />}>
+        <Screen />
+      </Suspense>
+    </LoadFailed>
+  );
 }
 
 export function App() {
@@ -115,13 +149,5 @@ export function App() {
     importPlay().catch(() => {});
   }, []);
 
-  return screen === 'play' ? (
-    <LoadFailed>
-      <Suspense fallback={<Loading />}>
-        <Play />
-      </Suspense>
-    </LoadFailed>
-  ) : (
-    <Menu />
-  );
+  return screen === 'play' ? <PlayScreen /> : <Menu />;
 }
