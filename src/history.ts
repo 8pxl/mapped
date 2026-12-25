@@ -49,18 +49,29 @@ export function addToHistory(run: RunEntry) {
 }
 
 /**
- * Every best score kept, from before the history existed too. Bests are only ever saved under a game and a region key
- * (see saveBest and regionKeys), so read those keys directly: scanning every key in storage costs a second once
- * other apps on the same origin have filled it.
+ * Every best score kept, from before the history existed too. Bests are only saved under a game and a region key (see
+ * saveBest and regionKeys), so a storage full of other apps' keys is read by looking those keys up, and a nearly empty
+ * one by scanning it: whichever means fewer reads.
  */
 export function allBests(): { mode: Mode; region: string; best: Best }[] {
   const out: { mode: Mode; region: string; best: Best }[] = [];
-  const regions = regionKeys();
-  for (const mode of MODE_IDS)
-    for (const region of regions) {
-      const best = loadBest(mode, region);
-      if (best && typeof best.score === 'number' && typeof best.time === 'number') out.push({ mode, region, best });
+  const add = (mode: Mode, region: string) => {
+    const best = loadBest(mode, region);
+    if (best && typeof best.score === 'number' && typeof best.time === 'number') out.push({ mode, region, best });
+  };
+  try {
+    const regions = regionKeys();
+    if (localStorage.length > MODE_IDS.length * regions.length) {
+      for (const mode of MODE_IDS) for (const region of regions) add(mode, region);
+    } else {
+      for (let i = 0; i < localStorage.length; i++) {
+        const m = localStorage.key(i)?.match(/^pinpoint:best:([^:]+):(.+)$/);
+        if (m && isMode(m[1])) add(m[1], m[2]);
+      }
     }
+  } catch {
+    /* storage unavailable */
+  }
   return out;
 }
 
