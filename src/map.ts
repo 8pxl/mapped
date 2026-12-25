@@ -276,11 +276,15 @@ export class MapView {
     this.path = geoPath(projection);
     this.projection = projection;
     const key = drawingKey(region.id, projection);
-    let drawn = cached(drawnCache, DRAWN_KEEP, key, () => draw(SHAPES, LAND, projection));
+    // Turning a phone shows the map bigger, so a drawing made in portrait is made at the landscape scale: the turn
+    // can then reuse it.
+    const turned = region.projection().fitExtent([[pad, pad], [h - pad, w - pad]], fitTarget(region));
+    const drawWith = turned.scale() > projection.scale() ? turned : projection;
+    let drawn = cached(drawnCache, DRAWN_KEEP, key, () => draw(SHAPES, LAND, drawWith));
     // The drawing may come from another size of this map: place it with a scale and shift instead of projecting
     // again. d3 resamples curves to within a pixel of the scale they were drawn at, so a much smaller drawing would
     // show its facets when enlarged: draw that one again.
-    if (fitOf(drawn, projection).k > MAX_ENLARGE) drawnCache.set(key, (drawn = draw(SHAPES, LAND, projection)));
+    if (fitOf(drawn, projection).k > MAX_ENLARGE) drawnCache.set(key, (drawn = draw(SHAPES, LAND, drawWith)));
     const fit = fitOf(drawn, projection);
     this.svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
     this.svg.replaceChildren();
