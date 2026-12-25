@@ -50,6 +50,11 @@ const projectionKey = (region: RegionDef, p: GeoProjection, w: number, h: number
 const TINY_SHARE = 0.0065;
 /** How long the map's size must hold still before it is redrawn for the new size. */
 const RESIZE_SETTLE_MS = 150;
+/**
+ * How long the view must stay still before a gesture's last position is drawn for real. Wheel and trackpad events
+ * carry no end, so this is when they count as finished; drags, pinches and transitions end sooner, on release.
+ */
+const GESTURE_SETTLE_MS = 160;
 
 export type Paint = 'c1' | 'c2' | 'c3' | 'missed';
 
@@ -107,8 +112,21 @@ export class MapView {
   private width = 0;
   private height = 0;
   private transform: ZoomTransform = zoomIdentity;
-  private zoomer: ZoomBehavior<SVGSVGElement, unknown>;
-  private sel: Selection<SVGSVGElement, unknown, null, undefined>;
+  /**
+   * The transform last written into the SVG (zoom layer, markers, effects) and the zoom layer it was written to.
+   * While a gesture runs, the SVG is left as drawn and moved as one picture with a CSS transform from this one to
+   * the current one, which the compositor applies without re-rasterising thousands of paths every frame.
+   */
+  private shown: ZoomTransform = zoomIdentity;
+  private shownLayer: SVGGElement | null = null;
+  /** The CSS transform on the SVG while a gesture is composited, else null. */
+  private composite: { k: number; x: number; y: number } | null = null;
+  private settled = true;
+  private settling = 0;
+  private wheeling = false;
+  private zoomer: ZoomBehavior<HTMLElement, unknown>;
+  /** The zoom listens on the host, not the SVG: the SVG's CSS transform must not move the pointer it reads. */
+  private sel: Selection<HTMLElement, unknown, null, undefined>;
   private zoomLayer!: SVGGElement;
   private markerLayer!: SVGGElement;
   private fxLayer!: SVGGElement;
@@ -138,12 +156,16 @@ export class MapView {
     this.svg = document.createElementNS(SVG_NS, 'svg');
     this.svg.classList.add('map');
     host.append(this.svg);
-    this.sel = select(this.svg);
-    this.zoomer = zoom<SVGSVGElement, unknown>()
+    this.sel = select(host);
+    this.zoomer = zoom<HTMLElement, unknown>()
       .clickDistance(6)
       // Wheel and trackpad gestures are handled in handleWheel instead.
       .filter((e) => e.type !== 'wheel' && !e.ctrlKey && !e.button)
-      .on('zoom', (e) => this.applyTransform(e.transform));
+      .on('zoom', (e) => this.applyTransform(e.transform))
+      // A drag, pinch or transition that ends is drawn for real at once; a wheel event's own end isn't the gesture's.
+      .on('end', () => {
+        if (!this.wheeling) this.settle();
+      });
 
     this.svg.addEventListener('wheel', (e) => this.handleWheel(e), { passive: false });
 
@@ -170,6 +192,7 @@ export class MapView {
   destroy() {
     this.resizer.disconnect();
     clearTimeout(this.resizing);
+    clearTimeout(this.settling);
     cancelAnimationFrame(this.frame);
     this.svg.remove();
   }
@@ -458,7 +481,7 @@ export class MapView {
     const hint = arrowFx(angle, km ? `${km.toLocaleString()} km` : '');
     const fx = this.addFx(at, hint.el, 1700);
     fx.rescale = (k) => hint.fit(span * k);
-    fx.rescale(this.transform.k);
+    fx.rescale(this.shown.k);
     return { km, dir };
   }
 
@@ -497,12 +520,36 @@ export class MapView {
    */
   private applyTransform(t: ZoomTransform) {
     this.transform = t;
+    this.settled = false;
+    clearTimeout(this.settling);
+    this.settling = window.setTimeout(() => this.settle(), GESTURE_SETTLE_MS);
+    if (!this.frame) this.frame = requestAnimationFrame(() => this.drawTransform());
+  }
+
+  /** The gesture is over: draw its last position into the SVG on the next frame. */
+  private settle() {
+    clearTimeout(this.settling);
+    this.settled = true;
     if (!this.frame) this.frame = requestAnimationFrame(() => this.drawTransform());
   }
 
   private drawTransform() {
     this.frame = 0;
     const t = this.transform;
+    // Mid-gesture, move the drawing as it stands. Not across a redraw (the layer is new and untransformed), nor while
+    // a resize waits to redraw: the viewBox then scales SVG units to CSS pixels, which the CSS transform is not in.
+    if (!this.settled && this.shownLayer === this.zoomLayer && this.host.clientWidth === this.width && this.host.clientHeight === this.height) {
+      const b = this.shown;
+      const k = t.k / b.k;
+      // With transform-origin 0 0, this takes a point drawn at b(p) to t(p): k·(b.k·p + b.x) + x = t.k·p + t.x.
+      this.composite = { k, x: t.x - k * b.x, y: t.y - k * b.y };
+      this.svg.style.transform = `translate(${this.composite.x}px,${this.composite.y}px) scale(${k})`;
+      return;
+    }
+    this.composite = null;
+    this.svg.style.removeProperty('transform');
+    this.shown = t;
+    this.shownLayer = this.zoomLayer;
     this.zoomLayer.setAttribute('transform', t.toString());
     // Patterns only need rescaling when the zoom level changes, not on every pan.
     if (t.k !== this.patternK) {
@@ -547,7 +594,8 @@ export class MapView {
   private addFx(at: [number, number], inner: SVGElement, life?: number) {
     const g = el('g', {});
     g.append(inner);
-    const [x, y] = this.transform.apply(at);
+    // Placed in the SVG as drawn: mid-gesture its CSS transform carries the effect along with the map.
+    const [x, y] = this.shown.apply(at);
     g.setAttribute('transform', `translate(${x},${y})`);
     this.fxLayer.append(g);
     const fx: Fx = { el: g, at };
@@ -567,6 +615,11 @@ export class MapView {
    * resize waits to redraw and the old viewBox is scaled to the new size.
    */
   private toMap(p: ClientPoint): [number, number] {
+    // Mid-gesture the SVG's CSS transform would enter its screen CTM; SVG units are CSS pixels then (see drawTransform).
+    if (this.composite) {
+      const rect = this.host.getBoundingClientRect();
+      return [p.clientX - rect.left, p.clientY - rect.top];
+    }
     const m = this.svg.getScreenCTM();
     if (!m) {
       const rect = this.svg.getBoundingClientRect();
@@ -580,6 +633,8 @@ export class MapView {
     if (!this.region) return;
     e.preventDefault();
     const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? this.height : 1;
+    // Each call below is a whole zoom gesture to d3, start to end; the view settles once the events stop instead.
+    this.wheeling = true;
     if (e.ctrlKey || e.metaKey) {
       // Trackpad pinches arrive as ctrl+wheel; ⌘/Ctrl + mouse wheel zooms too.
       const factor = Math.pow(2, -e.deltaY * unit * (e.ctrlKey ? 0.02 : 0.002));
@@ -589,6 +644,7 @@ export class MapView {
       const k = this.transform.k;
       this.zoomer.translateBy(this.sel, (-e.deltaX * unit) / k, (-e.deltaY * unit) / k);
     }
+    this.wheeling = false;
   }
 
   private elementsFor(code: string): Element[] {

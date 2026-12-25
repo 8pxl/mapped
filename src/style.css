@@ -1377,6 +1377,9 @@ kbd {
   cursor: grab;
   user-select: none;
   -webkit-user-select: none;
+  /* Its own compositor layer, so a pan or zoom moves the drawing as one picture (see drawTransform in map.ts). */
+  will-change: transform;
+  transform-origin: 0 0;
 }
 
 .map:active {
