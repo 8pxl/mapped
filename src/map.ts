@@ -20,7 +20,8 @@ interface Drawn {
   centroids: Map<string, [number, number]>;
   sphere: string;
   graticule: string;
-  coast: string;
+  /** Coastline path data, one string per grid cell (see coastTiles). */
+  coast: string[];
 }
 
 /**
@@ -50,6 +51,59 @@ const projectionKey = (region: RegionDef, p: GeoProjection, w: number, h: number
 const TINY_SHARE = 0.0065;
 /** How long the map's size must hold still before it is redrawn for the new size. */
 const RESIZE_SETTLE_MS = 150;
+/** Side of the grid cells the coastline is cut into, in map (pre-zoom) units. */
+const COAST_CELL = 48;
+
+/**
+ * Projects the coastline and cuts it into one path per grid cell. As a single path, the Eurasia-Africa ring alone
+ * spans the whole map, so Chromium re-strokes all of it for every raster tile on every pan and zoom frame; pieces
+ * with small boxes let it skip the ones outside a tile. Each run of points in one cell becomes an open subpath, so
+ * a line crossing into the next cell is drawn in full by the cell it starts in. Rings that never leave their cell
+ * stay closed. With round caps the cut ends overlap exactly where the round join used to be.
+ */
+function coastTiles(projection: GeoProjection): string[] {
+  const cells = new Map<number, string[]>();
+  const f = (v: number) => Math.round(v * 1000) / 1000;
+  const cellOf = (x: number, y: number) => Math.floor(x / COAST_CELL) * 65536 + Math.floor(y / COAST_CELL);
+  let cell = 0;
+  let run = '';
+  let x0 = 0;
+  let y0 = 0;
+  let cut = false;
+  const flush = () => {
+    // A run is only a moveTo when a ring is closed right after it crosses into a new cell.
+    if (!run.includes('L') && !run.endsWith('Z')) return void (run = '');
+    let list = cells.get(cell);
+    if (!list) cells.set(cell, (list = []));
+    list.push(run);
+    run = '';
+  };
+  geoPath(projection, {
+    moveTo(x, y) {
+      flush();
+      [x0, y0, cut] = [x, y, false];
+      cell = cellOf(x, y);
+      run = `M${f(x)},${f(y)}`;
+    },
+    lineTo(x, y) {
+      run += `L${f(x)},${f(y)}`;
+      const c = cellOf(x, y);
+      if (c === cell) return;
+      flush();
+      cut = true;
+      cell = c;
+      run = `M${f(x)},${f(y)}`;
+    },
+    closePath() {
+      if (cut) this.lineTo(x0, y0);
+      else run += 'Z';
+      flush();
+    },
+    arc() {},
+    beginPath() {},
+  })(LAND);
+  return [...cells.values()].map((runs) => runs.join(''));
+}
 
 export type Paint = 'c1' | 'c2' | 'c3' | 'missed';
 
@@ -317,11 +371,13 @@ export class MapView {
       this.centroids.set(shape.code, drawn.centroids.get(shape.code)!);
       if (isActive && sizeOf(this.bounds.get(shape.code)!) < this.tiny) tiny.push(shape);
     }
+    const coast = el('g', { class: 'coast' });
+    for (const d of drawn.coast) coast.append(el('path', { d }));
     this.paintLayer = el('g', { class: 'paints' });
     this.hoverOutline = el<SVGPathElement>('path', { class: 'hover-outline' });
     zoomLayer.append(
       countries,
-      el('path', { class: 'coast', d: drawn.coast }),
+      coast,
       this.paintLayer,
       this.hoverOutline,
       el('path', { class: 'rim', d: this.path({ type: 'Sphere' }) ?? '' }),
@@ -368,7 +424,7 @@ export class MapView {
       centroids: new Map(),
       sphere: this.path({ type: 'Sphere' }) ?? '',
       graticule: this.path(geoGraticule10()) ?? '',
-      coast: this.path(LAND) ?? '',
+      coast: coastTiles(this.projection),
     };
     for (const shape of SHAPES) {
       if (!shape.feature.geometry) continue;
