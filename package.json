@@ -6,7 +6,7 @@
     "build": "tsc && vite build",
     "typecheck": "tsc",
     "preview": "vite preview",
-    "data": "node scripts/build-data.mjs"
+    "data": "node scripts/build-data.mjs && node scripts/build-blocks.mjs"
   },
   "type": "module",
   "dependencies": {

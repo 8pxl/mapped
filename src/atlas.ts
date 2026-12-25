@@ -5,7 +5,8 @@
 import { feature, neighbors } from 'topojson-client';
 import atlas50 from 'world-atlas/countries-50m.json';
 import meta from './data/countries.json';
-import { ABSORB, buildShapes, geomKey, PALETTE, type CountriesTopology } from './data';
+import { ABSORB, geomKey, PALETTE, type CountriesTopology } from './data';
+import { buildShapes } from './shapes';
 
 const topo = atlas50 as unknown as CountriesTopology;
 
