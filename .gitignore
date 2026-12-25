@@ -3,3 +3,6 @@ dist
 
 # Local Netlify folder
 .netlify
+
+# Screenshots from scripts/shots.mjs
+shots
