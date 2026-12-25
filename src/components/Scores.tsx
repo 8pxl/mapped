@@ -13,13 +13,16 @@ const regionOrder = (key: string) => {
   return i < 0 ? REGIONS.length + key.split('+').length : i;
 };
 
+/** Built once: toLocaleDateString makes a new formatter on every call, which adds up over a list of runs. */
+const shortDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+
 /** "Today", "Yesterday", or a short date. */
 function when(at: number, now = new Date()) {
   const day = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
   const ago = Math.round((day(now) - day(new Date(at))) / 86_400_000);
   if (ago === 0) return 'Today';
   if (ago === 1) return 'Yesterday';
-  return new Date(at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  return shortDate.format(at);
 }
 
 function Chip({ mode, daily }: { mode: Mode; daily?: boolean }) {
