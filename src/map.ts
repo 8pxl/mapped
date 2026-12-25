@@ -1,37 +1,27 @@
-import { geoDistance, geoGraticule10, geoPath, type GeoPath, type GeoProjection } from 'd3-geo';
+import { geoDistance, geoPath, type GeoPath, type GeoProjection } from 'd3-geo';
 import { select, type Selection } from 'd3-selection';
 import 'd3-transition';
 import { zoom, zoomIdentity, type ZoomBehavior, type ZoomTransform } from 'd3-zoom';
-import type { Feature, MultiPolygon, Polygon } from 'geojson';
 import { COLOUR_OF, ISLANDS, LAND, SHAPES } from './atlas';
 import { PALETTE, type Country, type Shape } from './data';
+import { applyFit, draw, drawingKey, fitBox, fitOf, isIdentity, sizeOf, type Box, type Drawn, type Fit } from './drawing';
 import { comboTier } from './game';
 import { fitTarget, type RegionDef } from './regions';
 import { islandZones, zonePath, type Site } from './zones';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
-type Box = [[number, number], [number, number]];
-
-/** Everything about a drawing that depends only on the projection: path data, and each country's box and centre. */
-interface Drawn {
-  d: Map<string, string>;
-  bounds: Map<string, Box>;
-  centroids: Map<string, [number, number]>;
-  sphere: string;
-  graticule: string;
-  /** Coastline path data, one string per grid cell (see coastTiles). */
-  coast: string[];
-}
-
 /**
  * Projecting the detailed atlas and building island zones costs about two seconds of CPU for the world map on a
- * slow device, and a replayed round, the next round or coming back from the results redraws the same map at the
- * same size. The last few drawings are kept, keyed by everything they depend on. Each holds a few MB of path data.
+ * slow device, and a replayed round, the next round, coming back from the results or a resize redraws the same map.
+ * The last few drawings are kept, keyed by everything they depend on: a drawing serves every size of its map (see
+ * Drawn), zones only one. Each drawing holds a few MB of path data.
  */
 const drawnCache = new Map<string, Drawn>();
 const zoneCache = new Map<string, Map<string, string>>();
 const DRAWN_KEEP = 2;
+/** How far a drawing may be enlarged to fit a bigger map before it is drawn again at that size. */
+const MAX_ENLARGE = 1.25;
 const ZONES_KEEP = 4;
 
 /** Gets a cached value, marking it most recently used, or makes, stores and returns it. */
@@ -44,67 +34,10 @@ function cached<V>(cache: Map<string, V>, keep: number, key: string, make: () =>
   return value;
 }
 
-/** Identifies a projection: d3 projections are fixed by their type (one per region), scale, offset, rotation and clip. */
-const projectionKey = (region: RegionDef, p: GeoProjection, w: number, h: number) =>
-  [region.id, w, h, p.scale(), p.translate(), p.rotate(), p.clipAngle(), p.precision()].join('|');
 /** Countries smaller than this share of the map's width get a round marker so they can still be clicked. */
 const TINY_SHARE = 0.0065;
 /** How long the map's size must hold still before it is redrawn for the new size. */
 const RESIZE_SETTLE_MS = 150;
-/** Side of the grid cells the coastline is cut into, in map (pre-zoom) units. */
-const COAST_CELL = 48;
-
-/**
- * Projects the coastline and cuts it into one path per grid cell. As a single path, the Eurasia-Africa ring alone
- * spans the whole map, so Chromium re-strokes all of it for every raster tile on every pan and zoom frame; pieces
- * with small boxes let it skip the ones outside a tile. Each run of points in one cell becomes an open subpath, so
- * a line crossing into the next cell is drawn in full by the cell it starts in. Rings that never leave their cell
- * stay closed. With round caps the cut ends overlap exactly where the round join used to be.
- */
-function coastTiles(projection: GeoProjection): string[] {
-  const cells = new Map<number, string[]>();
-  const f = (v: number) => Math.round(v * 1000) / 1000;
-  const cellOf = (x: number, y: number) => Math.floor(x / COAST_CELL) * 65536 + Math.floor(y / COAST_CELL);
-  let cell = 0;
-  let run = '';
-  let x0 = 0;
-  let y0 = 0;
-  let cut = false;
-  const flush = () => {
-    // A run is only a moveTo when a ring is closed right after it crosses into a new cell.
-    if (!run.includes('L') && !run.endsWith('Z')) return void (run = '');
-    let list = cells.get(cell);
-    if (!list) cells.set(cell, (list = []));
-    list.push(run);
-    run = '';
-  };
-  geoPath(projection, {
-    moveTo(x, y) {
-      flush();
-      [x0, y0, cut] = [x, y, false];
-      cell = cellOf(x, y);
-      run = `M${f(x)},${f(y)}`;
-    },
-    lineTo(x, y) {
-      run += `L${f(x)},${f(y)}`;
-      const c = cellOf(x, y);
-      if (c === cell) return;
-      flush();
-      cut = true;
-      cell = c;
-      run = `M${f(x)},${f(y)}`;
-    },
-    closePath() {
-      if (cut) this.lineTo(x0, y0);
-      else run += 'Z';
-      flush();
-    },
-    arc() {},
-    beginPath() {},
-  })(LAND);
-  return [...cells.values()].map((runs) => runs.join(''));
-}
-
 /**
  * Wheel and trackpad events carry no end, so a burst of them counts as finished once this many frames pass without
  * one (about 160 ms at 60 Hz). Frames rather than milliseconds: a device slow to draw them waits proportionally
@@ -162,7 +95,7 @@ export class MapView {
   private paths = new Map<string, SVGPathElement>();
   private markers = new Map<string, Marker>();
   private centroids = new Map<string, [number, number]>();
-  private bounds = new Map<string, [[number, number], [number, number]]>();
+  private bounds = new Map<string, Box>();
   private fx: Fx[] = [];
   private path!: GeoPath;
   private width = 0;
@@ -204,6 +137,11 @@ export class MapView {
   private resizing = 0;
   /** The starting view; zoomed in on tall screens so wide maps aren't a thin strip. */
   private home: ZoomTransform = zoomIdentity;
+  /**
+   * The groups drawn from the last drawing, for a redraw at another size: making them again would have the browser
+   * parse megabytes of path data again, when they only need placing.
+   */
+  private built: { drawn: Drawn; active: Set<string>; sea: SVGGElement; land: SVGGElement } | null = null;
   private patterns: SVGPatternElement[] = [];
   private patternK = 0;
   private tiny = 9;
@@ -237,9 +175,10 @@ export class MapView {
       this.setHover(null, e);
     });
 
-    // A redraw projects every shape and rebuilds the island zones, which costs from a few hundred milliseconds to
-    // seconds on a phone, so it waits for the size to settle: dragging a window edge or the address bar sliding
-    // away redraws once instead of every frame. Meanwhile the viewBox scales the old drawing to fit.
+    // A redraw at a new size reuses the projected map but rebuilds the island zones and the map's elements, which
+    // can still take a few hundred milliseconds on a phone, so it waits for the size to settle: dragging a window
+    // edge or the address bar sliding away redraws once instead of every frame. Meanwhile the viewBox scales the
+    // old drawing to fit.
     this.resizer = new ResizeObserver(() => {
       clearTimeout(this.resizing);
       this.resizing = window.setTimeout(() => {
@@ -365,58 +304,84 @@ export class MapView {
       .fitExtent([[inset.left + pad, inset.top + pad], [w - inset.right - pad, h - inset.bottom - pad]], fitTarget(region));
     this.path = geoPath(projection);
     this.projection = projection;
-    const key = projectionKey(region, projection, w, h);
-    const drawn = cached(drawnCache, DRAWN_KEEP, key, () => this.draw());
+    const key = drawingKey(region.id, projection);
+    // Turning a phone shows the map bigger, so a drawing made in portrait is made at the landscape scale: the turn
+    // can then reuse it.
+    const turned = region.projection().fitExtent([[pad, pad], [h - pad, w - pad]], fitTarget(region));
+    const drawWith = turned.scale() > projection.scale() ? turned : projection;
+    let drawn = cached(drawnCache, DRAWN_KEEP, key, () => draw(SHAPES, LAND, drawWith));
+    // The drawing may come from another size of this map: place it with a scale and shift instead of projecting
+    // again. d3 resamples curves to within a pixel of the scale they were drawn at, so a much smaller drawing would
+    // show its facets when enlarged: draw that one again.
+    if (fitOf(drawn, projection).k > MAX_ENLARGE) drawnCache.set(key, (drawn = draw(SHAPES, LAND, drawWith)));
+    const fit = fitOf(drawn, projection);
     this.svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
     this.svg.replaceChildren();
-    this.paths.clear();
+    // The same drawing and countries in play: a resize. Keep the shapes' elements and only place them anew.
+    const reuse = this.built?.drawn === drawn && this.built.active === this.active ? this.built : null;
+    if (!reuse) this.paths.clear();
     this.zones.clear();
     this.markers.clear();
     this.centroids.clear();
     this.bounds.clear();
     this.fx = [];
 
-    this.svg.insertAdjacentHTML('afterbegin', defs());
+    this.svg.insertAdjacentHTML('afterbegin', defs(fit.k));
     this.patterns = [...this.svg.querySelectorAll<SVGPatternElement>('pattern.scaled')];
     this.patternK = 0;
     const zoomLayer = el('g', { class: 'zoom-layer' });
-    zoomLayer.append(
-      el('path', { class: 'sea', d: drawn.sphere }),
-      el('path', { class: 'sea-dots', d: drawn.sphere }),
-      el('path', { class: 'graticule', d: drawn.graticule }),
-    );
-    this.zoneLayer = el('g', { class: 'zones' });
-    zoomLayer.append(this.zoneLayer);
-    const countries = el('g', { class: 'countries' });
-    const tiny: Shape[] = [];
-    for (const shape of SHAPES) {
-      const d = drawn.d.get(shape.key);
-      if (!d) continue;
-      const isActive = !!shape.code && this.active.has(shape.code);
-      const p = el<SVGPathElement>('path', { class: `land ${isActive ? 'active' : 'inactive'}`, d, 'data-key': shape.key });
-      countries.append(p);
-      if (!shape.code) continue;
-      this.paths.set(shape.code, p);
-      this.bounds.set(shape.code, drawn.bounds.get(shape.code)!);
-      this.centroids.set(shape.code, drawn.centroids.get(shape.code)!);
-      if (isActive && sizeOf(this.bounds.get(shape.code)!) < this.tiny) tiny.push(shape);
+    // Everything drawn from `drawn` sits in groups that fit it to this size; zones and markers are made per size.
+    let sea: SVGGElement;
+    let land: SVGGElement;
+    if (reuse) {
+      ({ sea, land } = reuse);
+      place(sea, fit);
+      place(land, fit);
+      this.paintLayer.replaceChildren();
+    } else {
+      sea = place(el('g', {}), fit);
+      sea.append(
+        el('path', { class: 'sea', d: drawn.sphere }),
+        el('path', { class: 'sea-dots', d: drawn.sphere }),
+        el('path', { class: 'graticule', d: drawn.graticule }),
+      );
+      const countries = el('g', { class: 'countries' });
+      for (const shape of SHAPES) {
+        const d = drawn.d.get(shape.key);
+        if (!d) continue;
+        const isActive = !!shape.code && this.active.has(shape.code);
+        const p = el<SVGPathElement>('path', { class: `land ${isActive ? 'active' : 'inactive'}`, d, 'data-key': shape.key });
+        countries.append(p);
+        if (shape.code) this.paths.set(shape.code, p);
+      }
+      this.paintLayer = el('g', { class: 'paints' });
+      this.hoverOutline = el<SVGPathElement>('path', { class: 'hover-outline' });
+      const coast = el('g', { class: 'coast' });
+      for (const d of drawn.coast) coast.append(el('path', { d }));
+      land = place(el('g', {}), fit);
+      land.append(
+        countries,
+        coast,
+        this.paintLayer,
+        this.hoverOutline,
+        el('path', { class: 'rim', d: drawn.sphere }),
+      );
+      this.built = { drawn, active: this.active, sea, land };
     }
-    const coast = el('g', { class: 'coast' });
-    for (const d of drawn.coast) coast.append(el('path', { d }));
-    this.paintLayer = el('g', { class: 'paints' });
-    this.hoverOutline = el<SVGPathElement>('path', { class: 'hover-outline' });
-    zoomLayer.append(
-      countries,
-      coast,
-      this.paintLayer,
-      this.hoverOutline,
-      el('path', { class: 'rim', d: this.path({ type: 'Sphere' }) ?? '' }),
-    );
+    this.zoneLayer = el('g', { class: 'zones' });
+    zoomLayer.append(sea, this.zoneLayer, land);
+    const tiny: string[] = [];
+    for (const code of this.paths.keys()) {
+      const box = fitBox(fit, drawn.bounds.get(code)!);
+      this.bounds.set(code, box);
+      this.centroids.set(code, applyFit(fit, drawn.centroids.get(code)!));
+      if (this.active.has(code) && sizeOf(box) < this.tiny) tiny.push(code);
+    }
     this.defs = this.svg.querySelector('defs')!;
     this.zoomLayer = zoomLayer;
 
     this.markerLayer = el('g', { class: 'markers' });
-    for (const shape of tiny) this.addMarker(shape.code!, shape.key, this.centroids.get(shape.code!)!, sizeOf(this.bounds.get(shape.code!)!));
+    for (const code of tiny) this.addMarker(code, code, this.centroids.get(code)!, sizeOf(this.bounds.get(code)!));
     for (const c of this.pointsOnly) {
       const at = projection([c.latlng[1], c.latlng[0]]);
       if (!at) continue;
@@ -424,7 +389,7 @@ export class MapView {
       this.bounds.set(c.code, [at, at]);
       this.addMarker(c.code, c.code, at, 0);
     }
-    this.buildZones(projection, w, h, key);
+    this.buildZones(drawn, fit, projection, w, h, region.id);
     this.fxLayer = el('g', { class: 'fx' });
     this.svg.append(zoomLayer, this.markerLayer, this.fxLayer);
 
@@ -446,36 +411,22 @@ export class MapView {
     this.sel.call(this.zoomer.transform, this.home);
   }
 
-  /** Projects every shape with the current path; the part of render() that depends only on the projection. */
-  private draw(): Drawn {
-    const drawn: Drawn = {
-      d: new Map(),
-      bounds: new Map(),
-      centroids: new Map(),
-      sphere: this.path({ type: 'Sphere' }) ?? '',
-      graticule: this.path(geoGraticule10()) ?? '',
-      coast: coastTiles(this.projection),
-    };
-    for (const shape of SHAPES) {
-      if (!shape.feature.geometry) continue;
-      const d = this.path(shape.feature);
-      if (!d) continue;
-      drawn.d.set(shape.key, d);
-      if (!shape.code) continue;
-      drawn.bounds.set(shape.code, this.path.bounds(shape.feature as Feature));
-      drawn.centroids.set(shape.code, this.path.centroid(largestPart(shape.feature as Feature)));
-    }
-    return drawn;
-  }
-
   /**
    * Gives small island countries a larger click zone around their islands (see zones.ts). Coastline points of every
    * visible shape take part, so a zone stops halfway to the next coast, including coasts that aren't in the quiz.
    */
-  private buildZones(projection: GeoProjection, w: number, h: number, projectionKey: string) {
-    // Zones also depend on which countries are in play, and the point-only ones' spots.
-    const key = [projectionKey, [...this.active].sort().join(), this.pointsOnly.map((c) => c.code).join()].join('|');
-    const paths = cached(zoneCache, ZONES_KEEP, key, () => this.zonePaths(projection, w, h));
+  private buildZones(drawn: Drawn, fit: Fit, projection: GeoProjection, w: number, h: number, regionId: string) {
+    // Zones depend on the size and fit, which countries are in play, and the point-only ones' spots.
+    const key = [
+      drawingKey(regionId, projection),
+      w,
+      h,
+      projection.scale(),
+      projection.translate(),
+      [...this.active].sort().join(),
+      this.pointsOnly.map((c) => c.code).join(),
+    ].join('|');
+    const paths = cached(zoneCache, ZONES_KEEP, key, () => this.zonePaths(drawn, fit, w, h));
     for (const [code, d] of paths) {
       const p = el<SVGPathElement>('path', { class: 'zone', d, 'data-key': code });
       this.zoneLayer.append(p);
@@ -483,34 +434,23 @@ export class MapView {
     }
   }
 
-  private zonePaths(projection: GeoProjection, w: number, h: number): Map<string, string> {
+  private zonePaths(drawn: Drawn, fit: Fit, w: number, h: number): Map<string, string> {
     const pad = Math.max(14, w * 0.022);
     const zonedBelow = w * 0.03;
-    const clip = projection.clipAngle();
-    const [lon, lat] = projection.rotate();
-    // Azimuthal views hide the far hemisphere; points there would project onto the visible disc.
-    // An unclipped projection reports a clip angle of 0.
-    const visible = (p: [number, number]) => !clip || geoDistance(p, [-lon, -lat]) < (clip * Math.PI) / 180 - 0.01;
-    const inView = ([x, y]: [number, number]) => x > -w && x < 2 * w && y > -h && y < 2 * h;
     const sites: Site[] = [];
-    for (const shape of SHAPES) {
-      const g = shape.feature.geometry;
-      if (!g || (g.type !== 'Polygon' && g.type !== 'MultiPolygon')) continue;
+    for (const { shape, pts: ref } of drawn.sites) {
       const code = shape.code && this.active.has(shape.code) ? shape.code : null;
-      const zoned = !!code && ISLANDS.has(code) && sizeOf(this.path.bounds(largestPart(shape.feature as Feature))) < zonedBelow;
-      for (const poly of g.type === 'Polygon' ? [g.coordinates] : g.coordinates) {
-        const ring = poly[0];
-        const step = Math.max(1, Math.ceil(ring.length / 30));
-        const pts: [number, number][] = [];
-        for (let i = 0; i < ring.length; i += step) {
-          const lonlat = ring[i] as [number, number];
-          const p = visible(lonlat) ? projection(lonlat) : null;
-          if (p && inView(p)) pts.push(p);
-        }
-        if (!pts.length) continue;
-        const box = zoned ? padBox(pts, pad) : undefined;
-        for (const at of pts) sites.push({ at, code, box });
+      // A country hidden on the far side of the globe has no part size: like an empty box, it counts as small.
+      const zoned = !!code && ISLANDS.has(code) && (drawn.partSize.get(code) ?? -Infinity) * fit.k < zonedBelow;
+      const pts: [number, number][] = [];
+      for (let i = 0; i < ref.length; i += 2) {
+        const x = fit.x + fit.k * ref[i];
+        const y = fit.y + fit.k * ref[i + 1];
+        if (x > -w && x < 2 * w && y > -h && y < 2 * h) pts.push([x, y]);
       }
+      if (!pts.length) continue;
+      const box = zoned ? padBox(pts, pad) : undefined;
+      for (const at of pts) sites.push({ at, code, box });
     }
     for (const c of this.pointsOnly) {
       const at = this.centroids.get(c.code);
@@ -819,6 +759,13 @@ function el<T extends SVGElement = SVGGElement>(tag: string, attrs: Record<strin
   return e;
 }
 
+/** Places a group drawn from a drawing at this size of its map. Strokes keep their width: map paths don't scale theirs. */
+function place(g: SVGGElement, fit: Fit) {
+  if (isIdentity(fit)) g.removeAttribute('transform');
+  else g.setAttribute('transform', `matrix(${fit.k} 0 0 ${fit.k} ${fit.x} ${fit.y})`);
+  return g;
+}
+
 /** The projected outline of the globe as one ring, for trimming shapes to the map's edge. */
 function sphereOutline(path: GeoPath): [number, number][] | undefined {
   const ring: [number, number][] = [];
@@ -834,7 +781,7 @@ function sphereOutline(path: GeoPath): [number, number][] | undefined {
 
 const COMPASS = ['east', 'northeast', 'north', 'northwest', 'west', 'southwest', 'south', 'southeast'];
 
-function padBox(pts: [number, number][], pad: number): [[number, number], [number, number]] {
+function padBox(pts: [number, number][], pad: number): Box {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const [x, y] of pts) {
     x0 = Math.min(x0, x);
@@ -895,21 +842,6 @@ function arrowFx(angle: number, label: string) {
   return { el: g, fit };
 }
 
-const sizeOf = ([[x0, y0], [x1, y1]]: [[number, number], [number, number]]) => Math.max(x1 - x0, y1 - y0);
-
-/** The biggest polygon of a country, so markers land on the mainland rather than between islands. */
-function largestPart(f: Feature): Feature {
-  const g = f.geometry as Polygon | MultiPolygon;
-  if (g.type !== 'MultiPolygon') return f;
-  const area = (ring: number[][]) => {
-    let a = 0;
-    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) a += (ring[j][0] + ring[i][0]) * (ring[j][1] - ring[i][1]);
-    return Math.abs(a);
-  };
-  const best = g.coordinates.reduce((a, b) => (area(b[0]) > area(a[0]) ? b : a));
-  return { type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: best } };
-}
-
 const colourOf = (code: string) => COLOUR_OF.get(code) ?? '#fff';
 
 /** A transit-style station badge: a bold disc carrying the country code. */
@@ -964,19 +896,29 @@ function beaconFx() {
   return g;
 }
 
-const defs = () => `<defs>
-  <pattern id="stipple" class="scaled" width="7" height="7" patternUnits="userSpaceOnUse">
-    <circle cx="3.5" cy="3.5" r="0.75" fill="#fff" fill-opacity="0.17"/>
-  </pattern>
-  <pattern id="hatch" class="scaled" data-turn="45" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-    <rect width="6" height="6" style="fill: var(--land)"/>
-    <path d="M0 0V6M0 0H6" style="stroke: var(--missed); stroke-width: 1.4; stroke-opacity: 0.7"/>
-  </pattern>
-  ${PALETTE.map(
-    (c, i) => `<pattern id="hatch-${i}" class="scaled" data-turn="45" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-    <rect width="5" height="5" style="fill: var(--land)"/>
+/**
+ * The map's fill patterns. They are sized in the user space of the shapes they fill, which a fit (see fitted) scales
+ * by `k`: tiles and their content shrink by as much, so hatching keeps the same size on screen whatever the fit.
+ */
+const defs = (k: number) => {
+  const pattern = (attrs: string, size: number, content: string) =>
+    `<pattern ${attrs} width="${size / k}" height="${size / k}" patternUnits="userSpaceOnUse">${k === 1 ? content : `<g transform="scale(${1 / k})">${content}</g>`}</pattern>`;
+  return `<defs>
+  ${pattern('id="stipple" class="scaled"', 7, '<circle cx="3.5" cy="3.5" r="0.75" fill="#fff" fill-opacity="0.17"/>')}
+  ${pattern(
+    'id="hatch" class="scaled" data-turn="45" patternTransform="rotate(45)"',
+    6,
+    `<rect width="6" height="6" style="fill: var(--land)"/>
+    <path d="M0 0V6M0 0H6" style="stroke: var(--missed); stroke-width: 1.4; stroke-opacity: 0.7"/>`,
+  )}
+  ${PALETTE.map((c, i) =>
+    pattern(
+      `id="hatch-${i}" class="scaled" data-turn="45" patternTransform="rotate(45)"`,
+      5,
+      `<rect width="5" height="5" style="fill: var(--land)"/>
     <rect width="5" height="5" fill="${c}" fill-opacity="0.12"/>
-    <path d="M0 0V5" stroke="${c}" stroke-width="1.5" stroke-opacity="0.9"/>
-  </pattern>`,
+    <path d="M0 0V5" stroke="${c}" stroke-width="1.5" stroke-opacity="0.9"/>`,
+    ),
   ).join('')}
 </defs>`;
+};
