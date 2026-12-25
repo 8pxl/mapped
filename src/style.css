@@ -3350,6 +3350,15 @@ kbd {
   text-align: right;
 }
 
+.score-more {
+  margin-top: 12px;
+}
+
+.score-more small {
+  font-weight: 400;
+  color: var(--mute);
+}
+
 .score-time {
   font-weight: 400;
   color: var(--mute);
