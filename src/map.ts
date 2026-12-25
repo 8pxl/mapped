@@ -117,6 +117,11 @@ export class MapView {
   private resizing = 0;
   /** The starting view; zoomed in on tall screens so wide maps aren't a thin strip. */
   private home: ZoomTransform = zoomIdentity;
+  /**
+   * The groups drawn from the last drawing, for a redraw at another size: making them again would have the browser
+   * parse megabytes of path data again, when they only need placing.
+   */
+  private built: { drawn: Drawn; active: Set<string>; sea: SVGGElement; land: SVGGElement } | null = null;
   private patterns: SVGPatternElement[] = [];
   private patternK = 0;
   private tiny = 9;
@@ -279,7 +284,9 @@ export class MapView {
     const fit = fitOf(drawn, projection);
     this.svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
     this.svg.replaceChildren();
-    this.paths.clear();
+    // The same drawing and countries in play: a resize. Keep the shapes' elements and only place them anew.
+    const reuse = this.built?.drawn === drawn && this.built.active === this.active ? this.built : null;
+    if (!reuse) this.paths.clear();
     this.zones.clear();
     this.markers.clear();
     this.centroids.clear();
@@ -290,45 +297,56 @@ export class MapView {
     this.patterns = [...this.svg.querySelectorAll<SVGPatternElement>('pattern.scaled')];
     this.patternK = 0;
     const zoomLayer = el('g', { class: 'zoom-layer' });
-    // Everything drawn from `drawn` sits in a group that fits it to this size; zones and markers are made per size.
-    const sea = fitted(fit);
-    sea.append(
-      el('path', { class: 'sea', d: drawn.sphere }),
-      el('path', { class: 'sea-dots', d: drawn.sphere }),
-      el('path', { class: 'graticule', d: drawn.graticule }),
-    );
-    this.zoneLayer = el('g', { class: 'zones' });
-    zoomLayer.append(sea, this.zoneLayer);
-    const countries = el('g', { class: 'countries' });
-    const tiny: Shape[] = [];
-    for (const shape of SHAPES) {
-      const d = drawn.d.get(shape.key);
-      if (!d) continue;
-      const isActive = !!shape.code && this.active.has(shape.code);
-      const p = el<SVGPathElement>('path', { class: `land ${isActive ? 'active' : 'inactive'}`, d, 'data-key': shape.key });
-      countries.append(p);
-      if (!shape.code) continue;
-      this.paths.set(shape.code, p);
-      this.bounds.set(shape.code, fitBox(fit, drawn.bounds.get(shape.code)!));
-      this.centroids.set(shape.code, applyFit(fit, drawn.centroids.get(shape.code)!));
-      if (isActive && sizeOf(this.bounds.get(shape.code)!) < this.tiny) tiny.push(shape);
+    // Everything drawn from `drawn` sits in groups that fit it to this size; zones and markers are made per size.
+    let sea: SVGGElement;
+    let land: SVGGElement;
+    if (reuse) {
+      ({ sea, land } = reuse);
+      place(sea, fit);
+      place(land, fit);
+      this.paintLayer.replaceChildren();
+    } else {
+      sea = place(el('g', {}), fit);
+      sea.append(
+        el('path', { class: 'sea', d: drawn.sphere }),
+        el('path', { class: 'sea-dots', d: drawn.sphere }),
+        el('path', { class: 'graticule', d: drawn.graticule }),
+      );
+      const countries = el('g', { class: 'countries' });
+      for (const shape of SHAPES) {
+        const d = drawn.d.get(shape.key);
+        if (!d) continue;
+        const isActive = !!shape.code && this.active.has(shape.code);
+        const p = el<SVGPathElement>('path', { class: `land ${isActive ? 'active' : 'inactive'}`, d, 'data-key': shape.key });
+        countries.append(p);
+        if (shape.code) this.paths.set(shape.code, p);
+      }
+      this.paintLayer = el('g', { class: 'paints' });
+      this.hoverOutline = el<SVGPathElement>('path', { class: 'hover-outline' });
+      land = place(el('g', {}), fit);
+      land.append(
+        countries,
+        el('path', { class: 'coast', d: drawn.coast }),
+        this.paintLayer,
+        this.hoverOutline,
+        el('path', { class: 'rim', d: drawn.sphere }),
+      );
+      this.built = { drawn, active: this.active, sea, land };
     }
-    this.paintLayer = el('g', { class: 'paints' });
-    this.hoverOutline = el<SVGPathElement>('path', { class: 'hover-outline' });
-    const land = fitted(fit);
-    land.append(
-      countries,
-      el('path', { class: 'coast', d: drawn.coast }),
-      this.paintLayer,
-      this.hoverOutline,
-      el('path', { class: 'rim', d: drawn.sphere }),
-    );
-    zoomLayer.append(land);
+    this.zoneLayer = el('g', { class: 'zones' });
+    zoomLayer.append(sea, this.zoneLayer, land);
+    const tiny: string[] = [];
+    for (const code of this.paths.keys()) {
+      const box = fitBox(fit, drawn.bounds.get(code)!);
+      this.bounds.set(code, box);
+      this.centroids.set(code, applyFit(fit, drawn.centroids.get(code)!));
+      if (this.active.has(code) && sizeOf(box) < this.tiny) tiny.push(code);
+    }
     this.defs = this.svg.querySelector('defs')!;
     this.zoomLayer = zoomLayer;
 
     this.markerLayer = el('g', { class: 'markers' });
-    for (const shape of tiny) this.addMarker(shape.code!, shape.key, this.centroids.get(shape.code!)!, sizeOf(this.bounds.get(shape.code!)!));
+    for (const code of tiny) this.addMarker(code, code, this.centroids.get(code)!, sizeOf(this.bounds.get(code)!));
     for (const c of this.pointsOnly) {
       const at = projection([c.latlng[1], c.latlng[0]]);
       if (!at) continue;
@@ -663,9 +681,11 @@ function el<T extends SVGElement = SVGGElement>(tag: string, attrs: Record<strin
   return e;
 }
 
-/** A group placing a drawing at this size of its map. Strokes keep their width: map paths don't scale theirs. */
-function fitted(fit: Fit) {
-  return isIdentity(fit) ? el('g', {}) : el('g', { transform: `matrix(${fit.k} 0 0 ${fit.k} ${fit.x} ${fit.y})` });
+/** Places a group drawn from a drawing at this size of its map. Strokes keep their width: map paths don't scale theirs. */
+function place(g: SVGGElement, fit: Fit) {
+  if (isIdentity(fit)) g.removeAttribute('transform');
+  else g.setAttribute('transform', `matrix(${fit.k} 0 0 ${fit.k} ${fit.x} ${fit.y})`);
+  return g;
 }
 
 /** The projected outline of the globe as one ring, for trimming shapes to the map's edge. */
