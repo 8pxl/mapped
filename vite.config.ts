@@ -34,4 +34,9 @@ const preloadPlayOnDeepLinks = (): Plugin => ({
 
 export default defineConfig({
   plugins: [react(), nonBlockingCss(), preloadPlayOnDeepLinks()],
+  build: {
+    // Flags are only shown in the play screen and the Learn list, each as an <img>: serve them all as files. Inlined
+    // as data URLs (Vite inlines assets under 4 kB) they put about 200 kB into the main script the menu waits for.
+    assetsInlineLimit: (file) => (file.includes('/flag-icons/') ? false : undefined),
+  },
 });

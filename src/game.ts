@@ -51,6 +51,10 @@ export class Game {
   get current(): Country | null {
     return this.queue[0] ?? null;
   }
+  /** The country asked after the current one, unless the current one is skipped or missed again. */
+  get next(): Country | null {
+    return this.queue[1] ?? null;
+  }
   get done() {
     return this.queue.length === 0;
   }

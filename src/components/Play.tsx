@@ -288,6 +288,11 @@ function Ticket({ session, ref }: { session: Session; ref: React.Ref<HTMLDivElem
   useEffect(() => {
     if (shake) replay('shake');
   }, [shake]);
+  // Flags are separate files: fetch the next one now, so the next question's flag shows at once instead of popping in.
+  const nextFlag = game.mode === 'name' || game.mode === 'flag' ? game.next?.flag : undefined;
+  useEffect(() => {
+    if (nextFlag) new Image().src = nextFlag;
+  }, [nextFlag]);
 
   const setRef = (node: HTMLDivElement | null) => {
     el.current = node;
