@@ -10,6 +10,42 @@ import { fitTarget, type RegionDef } from './regions';
 import { islandZones, zonePath, type Site } from './zones';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
+
+type Box = [[number, number], [number, number]];
+
+/** Everything about a drawing that depends only on the projection: path data, and each country's box and centre. */
+interface Drawn {
+  d: Map<string, string>;
+  bounds: Map<string, Box>;
+  centroids: Map<string, [number, number]>;
+  sphere: string;
+  graticule: string;
+  coast: string;
+}
+
+/**
+ * Projecting the detailed atlas and building island zones costs about two seconds of CPU for the world map on a
+ * slow device, and a replayed round, the next round or coming back from the results redraws the same map at the
+ * same size. The last few drawings are kept, keyed by everything they depend on. Each holds a few MB of path data.
+ */
+const drawnCache = new Map<string, Drawn>();
+const zoneCache = new Map<string, Map<string, string>>();
+const DRAWN_KEEP = 2;
+const ZONES_KEEP = 4;
+
+/** Gets a cached value, marking it most recently used, or makes, stores and returns it. */
+function cached<V>(cache: Map<string, V>, keep: number, key: string, make: () => V): V {
+  let value = cache.get(key);
+  if (value !== undefined) cache.delete(key);
+  else value = make();
+  cache.set(key, value);
+  while (cache.size > keep) cache.delete(cache.keys().next().value!);
+  return value;
+}
+
+/** Identifies a projection: d3 projections are fixed by their type (one per region), scale, offset, rotation and clip. */
+const projectionKey = (region: RegionDef, p: GeoProjection, w: number, h: number) =>
+  [region.id, w, h, p.scale(), p.translate(), p.rotate(), p.clipAngle(), p.precision()].join('|');
 /** Countries smaller than this share of the map's width get a round marker so they can still be clicked. */
 const TINY_SHARE = 0.0065;
 
@@ -239,6 +275,8 @@ export class MapView {
       .fitExtent([[inset.left + pad, inset.top + pad], [w - inset.right - pad, h - inset.bottom - pad]], fitTarget(region));
     this.path = geoPath(projection);
     this.projection = projection;
+    const key = projectionKey(region, projection, w, h);
+    const drawn = cached(drawnCache, DRAWN_KEEP, key, () => this.draw());
     this.svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
     this.svg.replaceChildren();
     this.paths.clear();
@@ -253,32 +291,31 @@ export class MapView {
     this.patternK = 0;
     const zoomLayer = el('g', { class: 'zoom-layer' });
     zoomLayer.append(
-      el('path', { class: 'sea', d: this.path({ type: 'Sphere' }) ?? '' }),
-      el('path', { class: 'sea-dots', d: this.path({ type: 'Sphere' }) ?? '' }),
-      el('path', { class: 'graticule', d: this.path(geoGraticule10()) ?? '' }),
+      el('path', { class: 'sea', d: drawn.sphere }),
+      el('path', { class: 'sea-dots', d: drawn.sphere }),
+      el('path', { class: 'graticule', d: drawn.graticule }),
     );
     this.zoneLayer = el('g', { class: 'zones' });
     zoomLayer.append(this.zoneLayer);
     const countries = el('g', { class: 'countries' });
     const tiny: Shape[] = [];
     for (const shape of SHAPES) {
-      if (!shape.feature.geometry) continue;
-      const d = this.path(shape.feature);
+      const d = drawn.d.get(shape.key);
       if (!d) continue;
       const isActive = !!shape.code && this.active.has(shape.code);
       const p = el<SVGPathElement>('path', { class: `land ${isActive ? 'active' : 'inactive'}`, d, 'data-key': shape.key });
       countries.append(p);
       if (!shape.code) continue;
       this.paths.set(shape.code, p);
-      this.bounds.set(shape.code, this.path.bounds(shape.feature as Feature));
-      this.centroids.set(shape.code, this.path.centroid(largestPart(shape.feature as Feature)));
+      this.bounds.set(shape.code, drawn.bounds.get(shape.code)!);
+      this.centroids.set(shape.code, drawn.centroids.get(shape.code)!);
       if (isActive && sizeOf(this.bounds.get(shape.code)!) < this.tiny) tiny.push(shape);
     }
     this.paintLayer = el('g', { class: 'paints' });
     this.hoverOutline = el<SVGPathElement>('path', { class: 'hover-outline' });
     zoomLayer.append(
       countries,
-      el('path', { class: 'coast', d: this.path(LAND) ?? '' }),
+      el('path', { class: 'coast', d: drawn.coast }),
       this.paintLayer,
       this.hoverOutline,
       el('path', { class: 'rim', d: this.path({ type: 'Sphere' }) ?? '' }),
@@ -295,7 +332,7 @@ export class MapView {
       this.bounds.set(c.code, [at, at]);
       this.addMarker(c.code, c.code, at, 0);
     }
-    this.buildZones(projection, w, h);
+    this.buildZones(projection, w, h, key);
     this.fxLayer = el('g', { class: 'fx' });
     this.svg.append(zoomLayer, this.markerLayer, this.fxLayer);
 
@@ -317,11 +354,44 @@ export class MapView {
     this.sel.call(this.zoomer.transform, this.home);
   }
 
+  /** Projects every shape with the current path; the part of render() that depends only on the projection. */
+  private draw(): Drawn {
+    const drawn: Drawn = {
+      d: new Map(),
+      bounds: new Map(),
+      centroids: new Map(),
+      sphere: this.path({ type: 'Sphere' }) ?? '',
+      graticule: this.path(geoGraticule10()) ?? '',
+      coast: this.path(LAND) ?? '',
+    };
+    for (const shape of SHAPES) {
+      if (!shape.feature.geometry) continue;
+      const d = this.path(shape.feature);
+      if (!d) continue;
+      drawn.d.set(shape.key, d);
+      if (!shape.code) continue;
+      drawn.bounds.set(shape.code, this.path.bounds(shape.feature as Feature));
+      drawn.centroids.set(shape.code, this.path.centroid(largestPart(shape.feature as Feature)));
+    }
+    return drawn;
+  }
+
   /**
    * Gives small island countries a larger click zone around their islands (see zones.ts). Coastline points of every
    * visible shape take part, so a zone stops halfway to the next coast, including coasts that aren't in the quiz.
    */
-  private buildZones(projection: GeoProjection, w: number, h: number) {
+  private buildZones(projection: GeoProjection, w: number, h: number, projectionKey: string) {
+    // Zones also depend on which countries are in play, and the point-only ones' spots.
+    const key = [projectionKey, [...this.active].sort().join(), this.pointsOnly.map((c) => c.code).join()].join('|');
+    const paths = cached(zoneCache, ZONES_KEEP, key, () => this.zonePaths(projection, w, h));
+    for (const [code, d] of paths) {
+      const p = el<SVGPathElement>('path', { class: 'zone', d, 'data-key': code });
+      this.zoneLayer.append(p);
+      this.zones.set(code, p);
+    }
+  }
+
+  private zonePaths(projection: GeoProjection, w: number, h: number): Map<string, string> {
     const pad = Math.max(14, w * 0.022);
     const zonedBelow = w * 0.03;
     const clip = projection.clipAngle();
@@ -354,18 +424,12 @@ export class MapView {
       const at = this.centroids.get(c.code);
       if (at) sites.push({ at, code: c.code, box: padBox([at], pad) });
     }
-    let zones: ReturnType<typeof islandZones>;
     try {
-      zones = islandZones(sites, w, h, sphereOutline(this.path));
+      return new Map([...islandZones(sites, w, h, sphereOutline(this.path))].map(([code, zone]) => [code, zonePath(zone)]));
     } catch (err) {
       // Zones only widen the click area around small islands; the round must still draw without them.
       console.error('island zones failed', err);
-      return;
-    }
-    for (const [code, zone] of zones) {
-      const p = el<SVGPathElement>('path', { class: 'zone', d: zonePath(zone), 'data-key': code });
-      this.zoneLayer.append(p);
-      this.zones.set(code, p);
+      return new Map();
     }
   }
 
