@@ -163,6 +163,10 @@ export class MapView {
       .clickDistance(6)
       // Wheel and trackpad gestures are handled in handleWheel instead.
       .filter((e) => e.type !== 'wheel' && !e.ctrlKey && !e.button)
+      // From a press on, hover holds still (see handleHover).
+      .on('start', () => {
+        this.settled = false;
+      })
       .on('zoom', (e) => this.applyTransform(e.transform))
       // A drag, pinch or transition that ends is drawn for real at once; a wheel event's own end isn't the gesture's.
       .on('end', () => {
@@ -727,6 +731,9 @@ export class MapView {
   private handleHover(e: PointerEvent) {
     if (e.pointerType === 'touch') return;
     this.pointer = { clientX: e.clientX, clientY: e.clientY };
+    // Mid-gesture the map trails the pointer by a frame, so near a border the highlight would flicker to a neighbour,
+    // and each change repaints the whole drawing. Hide the tooltip instead; hover catches up when the view settles.
+    if (!this.settled) return this.onHover(null, false, e);
     this.setHover(this.shapeAt(e.target), e);
   }
 
