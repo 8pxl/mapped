@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { todayNumber } from '../daily';
 import { formatTime, type Mode } from '../game';
 import { allBests, dailyRuns, loadHistory, type RunEntry } from '../history';
@@ -13,13 +13,31 @@ const regionOrder = (key: string) => {
   return i < 0 ? REGIONS.length + key.split('+').length : i;
 };
 
+/** Built once: toLocaleDateString makes a new formatter on every call, which adds up over a list of runs. */
+const shortDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+
+/** Rows a list shows at first, and how many more each "Show more" adds: a long account's hundreds of rows take seconds to lay out. */
+const FIRST = 20;
+const STEP = 40;
+
+/** Below a cut-short list: shows the next rows and says how many are still hidden. */
+function ShowMore({ hidden, onMore }: { hidden: number; onMore: () => void }) {
+  if (hidden <= 0) return null;
+  return (
+    <button type="button" className="btn-ghost score-more" onClick={onMore}>
+      Show {Math.min(hidden, STEP)} more
+      <small>{hidden} hidden</small>
+    </button>
+  );
+}
+
 /** "Today", "Yesterday", or a short date. */
 function when(at: number, now = new Date()) {
   const day = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
   const ago = Math.round((day(now) - day(new Date(at))) / 86_400_000);
   if (ago === 0) return 'Today';
   if (ago === 1) return 'Yesterday';
-  return new Date(at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  return shortDate.format(at);
 }
 
 function Chip({ mode, daily }: { mode: Mode; daily?: boolean }) {
@@ -46,6 +64,8 @@ export function ScoresPanel({ onPlay }: { onPlay: () => void }) {
     }),
     [today],
   );
+  const [shownBests, setShownBests] = useState(FIRST);
+  const [shownRecent, setShownRecent] = useState(FIRST);
   const fastest = days.reduce<(typeof days)[number] | null>((a, d) => (!a || d.run.time < a.run.time ? d : a), null);
 
   if (!history.length && !bests.length && !days.length)
@@ -93,7 +113,7 @@ export function ScoresPanel({ onPlay }: { onPlay: () => void }) {
             Best runs
           </h2>
           <ol className="score-list">
-            {bests.map(({ mode, region, best }) => {
+            {bests.slice(0, shownBests).map(({ mode, region, best }) => {
               const def = parseRegionKey(region);
               return (
                 <li key={`${mode}:${region}`} className="score-row">
@@ -109,6 +129,7 @@ export function ScoresPanel({ onPlay }: { onPlay: () => void }) {
               );
             })}
           </ol>
+          <ShowMore hidden={bests.length - shownBests} onMore={() => setShownBests((n) => n + STEP)} />
         </section>
       )}
 
@@ -118,10 +139,11 @@ export function ScoresPanel({ onPlay }: { onPlay: () => void }) {
             Recent runs
           </h2>
           <ol className="score-list">
-            {history.map((r) => (
+            {history.slice(0, shownRecent).map((r) => (
               <RecentRow key={r.at} run={r} />
             ))}
           </ol>
+          <ShowMore hidden={history.length - shownRecent} onMore={() => setShownRecent((n) => n + STEP)} />
         </section>
       )}
     </div>

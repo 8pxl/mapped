@@ -1,4 +1,5 @@
-import { isMode, type Best, type Mode } from './game';
+import { isMode, loadBest, MODE_IDS, type Best, type Mode } from './game';
+import { regionKeys } from './regions';
 import { loadRun, type DailyRun } from './daily';
 
 /** One finished round, as the Scores screen lists it. */
@@ -47,15 +48,26 @@ export function addToHistory(run: RunEntry) {
   }
 }
 
-/** Every best score kept, from before the history existed too. */
+/**
+ * Every best score kept, from before the history existed too. Bests are only saved under a game and a region key (see
+ * saveBest and regionKeys), so a storage full of other apps' keys is read by looking those keys up, and a nearly empty
+ * one by scanning it: whichever means fewer reads.
+ */
 export function allBests(): { mode: Mode; region: string; best: Best }[] {
   const out: { mode: Mode; region: string; best: Best }[] = [];
+  const add = (mode: Mode, region: string) => {
+    const best = loadBest(mode, region);
+    if (best && typeof best.score === 'number' && typeof best.time === 'number') out.push({ mode, region, best });
+  };
   try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const m = localStorage.key(i)?.match(/^pinpoint:best:([^:]+):(.+)$/);
-      if (!m || !isMode(m[1])) continue;
-      const best = JSON.parse(localStorage.getItem(m[0]) ?? 'null');
-      if (best && typeof best.score === 'number' && typeof best.time === 'number') out.push({ mode: m[1], region: m[2], best });
+    const regions = regionKeys();
+    if (localStorage.length > MODE_IDS.length * regions.length) {
+      for (const mode of MODE_IDS) for (const region of regions) add(mode, region);
+    } else {
+      for (let i = 0; i < localStorage.length; i++) {
+        const m = localStorage.key(i)?.match(/^pinpoint:best:([^:]+):(.+)$/);
+        if (m && isMode(m[1])) add(m[1], m[2]);
+      }
     }
   } catch {
     /* storage unavailable */

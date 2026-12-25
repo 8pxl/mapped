@@ -3345,11 +3345,23 @@ kbd {
   gap: 14px;
   padding: 10px 0;
   border-bottom: 1px solid var(--rule);
+  /* Rows below the fold skip layout and paint until they scroll near the screen. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 52px;
 }
 
 .score-row > .figure {
   font-size: 17px;
   text-align: right;
+}
+
+.score-more {
+  margin-top: 12px;
+}
+
+.score-more small {
+  font-weight: 400;
+  color: var(--mute);
 }
 
 .score-time {

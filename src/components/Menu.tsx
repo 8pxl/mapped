@@ -240,13 +240,15 @@ function ModeTabs({ mode, onChange }: { mode: Mode; onChange: (m: Mode) => void 
   );
 }
 
+const longDate = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+
 /** Today's puzzle. The link stays secret until it's been played and guessed at; then the time, the answer and its fact. */
 function DailyPanel() {
   const n = todayNumber();
   const theme = themeFor(n);
   const run = loadRun(n);
   const streak = dailyStreak(n);
-  const date = new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+  const date = longDate.format(new Date());
   const play = () => {
     sfx.click();
     useStore.getState().startDaily();
