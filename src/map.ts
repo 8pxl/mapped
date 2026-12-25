@@ -1,27 +1,15 @@
-import { geoDistance, geoGraticule10, geoPath, type GeoPath, type GeoProjection } from 'd3-geo';
+import { geoDistance, geoPath, type GeoPath, type GeoProjection } from 'd3-geo';
 import { select, type Selection } from 'd3-selection';
 import 'd3-transition';
 import { zoom, zoomIdentity, type ZoomBehavior, type ZoomTransform } from 'd3-zoom';
-import type { Feature, MultiPolygon, Polygon } from 'geojson';
 import { COLOUR_OF, ISLANDS, LAND, SHAPES } from './atlas';
 import { PALETTE, type Country, type Shape } from './data';
+import { draw, sizeOf, type Box, type Drawn } from './drawing';
 import { comboTier } from './game';
 import { fitTarget, type RegionDef } from './regions';
 import { islandZones, zonePath, type Site } from './zones';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
-
-type Box = [[number, number], [number, number]];
-
-/** Everything about a drawing that depends only on the projection: path data, and each country's box and centre. */
-interface Drawn {
-  d: Map<string, string>;
-  bounds: Map<string, Box>;
-  centroids: Map<string, [number, number]>;
-  sphere: string;
-  graticule: string;
-  coast: string;
-}
 
 /**
  * Projecting the detailed atlas and building island zones costs about two seconds of CPU for the world map on a
@@ -101,7 +89,7 @@ export class MapView {
   private paths = new Map<string, SVGPathElement>();
   private markers = new Map<string, Marker>();
   private centroids = new Map<string, [number, number]>();
-  private bounds = new Map<string, [[number, number], [number, number]]>();
+  private bounds = new Map<string, Box>();
   private fx: Fx[] = [];
   private path!: GeoPath;
   private width = 0;
@@ -282,7 +270,7 @@ export class MapView {
     this.path = geoPath(projection);
     this.projection = projection;
     const key = projectionKey(region, projection, w, h);
-    const drawn = cached(drawnCache, DRAWN_KEEP, key, () => this.draw());
+    const drawn = cached(drawnCache, DRAWN_KEEP, key, () => draw(SHAPES, LAND, projection));
     this.svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
     this.svg.replaceChildren();
     this.paths.clear();
@@ -338,7 +326,7 @@ export class MapView {
       this.bounds.set(c.code, [at, at]);
       this.addMarker(c.code, c.code, at, 0);
     }
-    this.buildZones(projection, w, h, key);
+    this.buildZones(drawn, w, h, key);
     this.fxLayer = el('g', { class: 'fx' });
     this.svg.append(zoomLayer, this.markerLayer, this.fxLayer);
 
@@ -360,36 +348,14 @@ export class MapView {
     this.sel.call(this.zoomer.transform, this.home);
   }
 
-  /** Projects every shape with the current path; the part of render() that depends only on the projection. */
-  private draw(): Drawn {
-    const drawn: Drawn = {
-      d: new Map(),
-      bounds: new Map(),
-      centroids: new Map(),
-      sphere: this.path({ type: 'Sphere' }) ?? '',
-      graticule: this.path(geoGraticule10()) ?? '',
-      coast: this.path(LAND) ?? '',
-    };
-    for (const shape of SHAPES) {
-      if (!shape.feature.geometry) continue;
-      const d = this.path(shape.feature);
-      if (!d) continue;
-      drawn.d.set(shape.key, d);
-      if (!shape.code) continue;
-      drawn.bounds.set(shape.code, this.path.bounds(shape.feature as Feature));
-      drawn.centroids.set(shape.code, this.path.centroid(largestPart(shape.feature as Feature)));
-    }
-    return drawn;
-  }
-
   /**
    * Gives small island countries a larger click zone around their islands (see zones.ts). Coastline points of every
    * visible shape take part, so a zone stops halfway to the next coast, including coasts that aren't in the quiz.
    */
-  private buildZones(projection: GeoProjection, w: number, h: number, projectionKey: string) {
+  private buildZones(drawn: Drawn, w: number, h: number, projectionKey: string) {
     // Zones also depend on which countries are in play, and the point-only ones' spots.
     const key = [projectionKey, [...this.active].sort().join(), this.pointsOnly.map((c) => c.code).join()].join('|');
-    const paths = cached(zoneCache, ZONES_KEEP, key, () => this.zonePaths(projection, w, h));
+    const paths = cached(zoneCache, ZONES_KEEP, key, () => this.zonePaths(drawn, w, h));
     for (const [code, d] of paths) {
       const p = el<SVGPathElement>('path', { class: 'zone', d, 'data-key': code });
       this.zoneLayer.append(p);
@@ -397,34 +363,23 @@ export class MapView {
     }
   }
 
-  private zonePaths(projection: GeoProjection, w: number, h: number): Map<string, string> {
+  private zonePaths(drawn: Drawn, w: number, h: number): Map<string, string> {
     const pad = Math.max(14, w * 0.022);
     const zonedBelow = w * 0.03;
-    const clip = projection.clipAngle();
-    const [lon, lat] = projection.rotate();
-    // Azimuthal views hide the far hemisphere; points there would project onto the visible disc.
-    // An unclipped projection reports a clip angle of 0.
-    const visible = (p: [number, number]) => !clip || geoDistance(p, [-lon, -lat]) < (clip * Math.PI) / 180 - 0.01;
-    const inView = ([x, y]: [number, number]) => x > -w && x < 2 * w && y > -h && y < 2 * h;
     const sites: Site[] = [];
-    for (const shape of SHAPES) {
-      const g = shape.feature.geometry;
-      if (!g || (g.type !== 'Polygon' && g.type !== 'MultiPolygon')) continue;
+    for (const { shape, pts: ref } of drawn.sites) {
       const code = shape.code && this.active.has(shape.code) ? shape.code : null;
-      const zoned = !!code && ISLANDS.has(code) && sizeOf(this.path.bounds(largestPart(shape.feature as Feature))) < zonedBelow;
-      for (const poly of g.type === 'Polygon' ? [g.coordinates] : g.coordinates) {
-        const ring = poly[0];
-        const step = Math.max(1, Math.ceil(ring.length / 30));
-        const pts: [number, number][] = [];
-        for (let i = 0; i < ring.length; i += step) {
-          const lonlat = ring[i] as [number, number];
-          const p = visible(lonlat) ? projection(lonlat) : null;
-          if (p && inView(p)) pts.push(p);
-        }
-        if (!pts.length) continue;
-        const box = zoned ? padBox(pts, pad) : undefined;
-        for (const at of pts) sites.push({ at, code, box });
+      // A country hidden on the far side of the globe has no part size: like an empty box, it counts as small.
+      const zoned = !!code && ISLANDS.has(code) && (drawn.partSize.get(code) ?? -Infinity) < zonedBelow;
+      const pts: [number, number][] = [];
+      for (let i = 0; i < ref.length; i += 2) {
+        const x = ref[i];
+        const y = ref[i + 1];
+        if (x > -w && x < 2 * w && y > -h && y < 2 * h) pts.push([x, y]);
       }
+      if (!pts.length) continue;
+      const box = zoned ? padBox(pts, pad) : undefined;
+      for (const at of pts) sites.push({ at, code, box });
     }
     for (const c of this.pointsOnly) {
       const at = this.centroids.get(c.code);
@@ -705,7 +660,7 @@ function sphereOutline(path: GeoPath): [number, number][] | undefined {
 
 const COMPASS = ['east', 'northeast', 'north', 'northwest', 'west', 'southwest', 'south', 'southeast'];
 
-function padBox(pts: [number, number][], pad: number): [[number, number], [number, number]] {
+function padBox(pts: [number, number][], pad: number): Box {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const [x, y] of pts) {
     x0 = Math.min(x0, x);
@@ -764,21 +719,6 @@ function arrowFx(angle: number, label: string) {
     }
   };
   return { el: g, fit };
-}
-
-const sizeOf = ([[x0, y0], [x1, y1]]: [[number, number], [number, number]]) => Math.max(x1 - x0, y1 - y0);
-
-/** The biggest polygon of a country, so markers land on the mainland rather than between islands. */
-function largestPart(f: Feature): Feature {
-  const g = f.geometry as Polygon | MultiPolygon;
-  if (g.type !== 'MultiPolygon') return f;
-  const area = (ring: number[][]) => {
-    let a = 0;
-    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) a += (ring[j][0] + ring[i][0]) * (ring[j][1] - ring[i][1]);
-    return Math.abs(a);
-  };
-  const best = g.coordinates.reduce((a, b) => (area(b[0]) > area(a[0]) ? b : a));
-  return { type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: best } };
 }
 
 const colourOf = (code: string) => COLOUR_OF.get(code) ?? '#fff';
