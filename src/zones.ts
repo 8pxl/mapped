@@ -23,15 +23,19 @@ export interface Site {
 export function islandZones(sites: Site[], width: number, height: number, outline?: Point[]) {
   const zones = new Map<string, Point[][][]>();
   if (sites.length < 2) return zones;
-  const voronoi = Delaunay.from(sites.map((s) => s.at)).voronoi([-width, -height, width * 2, height * 2]);
+  const near = nearBoxes(sites, width, height);
+  if (!near.length) return zones;
+  const voronoi = Delaunay.from(near.map((s) => s.at)).voronoi([-width, -height, width * 2, height * 2]);
   const cellsByCode = new Map<string, ClipPolygon[]>();
-  sites.forEach((site, i) => {
+  near.forEach((site, i) => {
     if (!site.code || !site.box) return;
     const cell = voronoi.cellPolygon(i) as Point[] | null;
     if (!cell) return;
     const clipped = clipToBox(cell, site.box);
     if (clipped.length < 3) return;
-    cellsByCode.set(site.code, [...(cellsByCode.get(site.code) ?? []), [clipped]]);
+    const cells = cellsByCode.get(site.code);
+    if (cells) cells.push([clipped]);
+    else cellsByCode.set(site.code, [[clipped]]);
   });
   for (const [code, cells] of cellsByCode) {
     const zone = mergeCells(cells, outline);
@@ -39,6 +43,33 @@ export function islandZones(sites: Site[], width: number, height: number, outlin
     else if (!zone) console.warn(`island zone for ${code} left out: the merge failed`);
   }
   return zones;
+}
+
+/**
+ * The sites that can shape a zone. Only the part of a cell inside its island's box is kept, and a site claims part of
+ * a box only if it is the closest site to some point there. Every point of a box is within the box's diagonal of the
+ * island's own sites, so a site farther than that from every box never is, and leaving it out of the Voronoi diagram
+ * changes no zone. On a continent's map that is most of the coastline, which halves the time zones take.
+ */
+function nearBoxes(sites: Site[], width: number, height: number): Site[] {
+  const boxes = new Set<Box>();
+  for (const s of sites) if (s.code && s.box) boxes.add(s.box);
+  if (!boxes.size) return [];
+  // Mark the cells of a coarse grid over the diagram's bounds that each box's reach overlaps.
+  const x0 = -width;
+  const y0 = -height;
+  const size = Math.max(16, Math.min(width, height) / 16);
+  const cols = Math.ceil((3 * width) / size) + 1;
+  const rows = Math.ceil((3 * height) / size) + 1;
+  const marked = new Uint8Array(cols * rows);
+  const col = (x: number) => Math.max(0, Math.min(cols - 1, Math.floor((x - x0) / size)));
+  const row = (y: number) => Math.max(0, Math.min(rows - 1, Math.floor((y - y0) / size)));
+  for (const [[bx0, by0], [bx1, by1]] of boxes) {
+    const reach = Math.hypot(bx1 - bx0, by1 - by0);
+    for (let r = row(by0 - reach); r <= row(by1 + reach); r++)
+      for (let c = col(bx0 - reach); c <= col(bx1 + reach); c++) marked[r * cols + c] = 1;
+  }
+  return sites.filter((s) => (s.code && s.box) || marked[row(s.at[1]) * cols + col(s.at[0])]);
 }
 
 /**
