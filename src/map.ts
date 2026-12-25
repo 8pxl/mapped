@@ -12,6 +12,8 @@ import { islandZones, zonePath, type Site } from './zones';
 const SVG_NS = 'http://www.w3.org/2000/svg';
 /** Countries smaller than this share of the map's width get a round marker so they can still be clicked. */
 const TINY_SHARE = 0.0065;
+/** How long the map's size must hold still before it is redrawn for the new size. */
+const RESIZE_SETTLE_MS = 150;
 
 export type Paint = 'c1' | 'c2' | 'c3' | 'missed';
 
@@ -88,6 +90,7 @@ export class MapView {
   private hovered: string | null = null;
   private frame = 0;
   private resizer: ResizeObserver;
+  private resizing = 0;
   /** The starting view; zoomed in on tall screens so wide maps aren't a thin strip. */
   private home: ZoomTransform = zoomIdentity;
   private patterns: SVGPatternElement[] = [];
@@ -115,12 +118,14 @@ export class MapView {
       this.setHover(null, e);
     });
 
-    let pending = 0;
+    // A redraw projects every shape and rebuilds the island zones, which costs from a few hundred milliseconds to
+    // seconds on a phone, so it waits for the size to settle: dragging a window edge or the address bar sliding
+    // away redraws once instead of every frame. Meanwhile the viewBox scales the old drawing to fit.
     this.resizer = new ResizeObserver(() => {
-      cancelAnimationFrame(pending);
-      pending = requestAnimationFrame(() => {
+      clearTimeout(this.resizing);
+      this.resizing = window.setTimeout(() => {
         if (this.region && (host.clientWidth !== this.width || host.clientHeight !== this.height)) this.render();
-      });
+      }, RESIZE_SETTLE_MS);
     });
     this.resizer.observe(host);
   }
@@ -128,6 +133,7 @@ export class MapView {
   /** Stops watching the host's size and removes the map, for when its screen goes away. */
   destroy() {
     this.resizer.disconnect();
+    clearTimeout(this.resizing);
     cancelAnimationFrame(this.frame);
     this.svg.remove();
   }
@@ -492,15 +498,28 @@ export class MapView {
     this.fx = this.fx.filter((f) => f !== fx);
   }
 
+  /**
+   * A point on screen in the SVG's own coordinates. These match CSS pixels from the SVG's corner, except while a
+   * resize waits to redraw and the old viewBox is scaled to the new size.
+   */
+  private toMap(p: ClientPoint): [number, number] {
+    const m = this.svg.getScreenCTM();
+    if (!m) {
+      const rect = this.svg.getBoundingClientRect();
+      return [p.clientX - rect.left, p.clientY - rect.top];
+    }
+    const { x, y } = new DOMPoint(p.clientX, p.clientY).matrixTransform(m.inverse());
+    return [x, y];
+  }
+
   private handleWheel(e: WheelEvent) {
     if (!this.region) return;
     e.preventDefault();
     const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? this.height : 1;
     if (e.ctrlKey || e.metaKey) {
       // Trackpad pinches arrive as ctrl+wheel; ⌘/Ctrl + mouse wheel zooms too.
-      const rect = this.svg.getBoundingClientRect();
       const factor = Math.pow(2, -e.deltaY * unit * (e.ctrlKey ? 0.02 : 0.002));
-      this.zoomer.scaleBy(this.sel, factor, [e.clientX - rect.left, e.clientY - rect.top]);
+      this.zoomer.scaleBy(this.sel, factor, this.toMap(e));
     } else {
       // Two-finger trackpad drags (and plain mouse wheels) pan.
       const k = this.transform.k;
@@ -572,8 +591,7 @@ export class MapView {
   }
 
   private pick(shape: Shape, p: ClientPoint, alts?: Shape[]) {
-    const rect = this.svg.getBoundingClientRect();
-    const at = this.transform.invert([p.clientX - rect.left, p.clientY - rect.top]);
+    const at = this.transform.invert(this.toMap(p));
     this.onPick({ shape, active: !!shape.code && this.active.has(shape.code), at, alts });
   }
 
