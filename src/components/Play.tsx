@@ -193,13 +193,6 @@ function Hud({ session }: { session: Session }) {
   const { game, def, ranked, full, finished, challenge } = session;
   const muted = useStore((s) => s.muted);
   useStore((s) => s.tick);
-  const [, redraw] = useReducer((n: number) => n + 1, 0);
-  // The clock ticks on its own; everything else re-renders with the store.
-  useEffect(() => {
-    if (finished) return;
-    const id = setInterval(redraw, 250);
-    return () => clearInterval(id);
-  }, [finished]);
   const total = game.pool.length;
   return (
     <header className="hud">
@@ -254,7 +247,7 @@ function Hud({ session }: { session: Session }) {
         )}
         <span className="stat">
           <small>Time</small>
-          <b className="figure">{formatTime(game.elapsed)}</b>
+          <Clock game={game} finished={finished} />
         </span>
         <button className="icon-btn" id="restart" onClick={() => useStore.getState().restart()} aria-label="Restart round" title="Restart (R)">
           <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -462,4 +455,29 @@ function useKeys(viewRef: React.RefObject<MapView | null>) {
       document.removeEventListener('keyup', onUp);
     };
   }, [viewRef]);
+}
+
+/**
+ * The round clock re-renders itself, apart from the HUD, once per displayed second: each
+ * timeout is aimed at the next whole second of the round's time. It rests while the tab is
+ * hidden and catches up as the tab comes back. Anything else that moves the time (a miss's
+ * penalty, a restart, the finish) re-renders the HUD, which renders this afresh and re-aims it.
+ */
+function Clock({ game, finished }: { game: Session['game']; finished: boolean }) {
+  const [, redraw] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    if (finished) return;
+    let id: ReturnType<typeof setTimeout> | undefined;
+    if (!document.hidden) id = setTimeout(redraw, 1000 - (game.elapsed % 1000));
+    const onVisibility = () => {
+      clearTimeout(id);
+      if (!document.hidden) redraw();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearTimeout(id);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  });
+  return <b className="figure">{formatTime(game.elapsed)}</b>;
 }
