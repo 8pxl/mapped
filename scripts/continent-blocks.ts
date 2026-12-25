@@ -8,8 +8,9 @@ import type { MultiPolygon, Polygon } from 'geojson';
 import polygonClipping, { type Polygon as ClipPolygon } from 'polygon-clipping';
 import atlas110 from 'world-atlas/countries-110m.json';
 import type { BlocksData } from '../src/blocks';
-import { buildShapes, countryByCode, type CountriesTopology } from '../src/data';
+import { countryByCode, type CountriesTopology } from '../src/data';
 import { CONTINENTS, type ContinentId } from '../src/regions';
+import { buildShapes } from '../src/shapes';
 
 type Point = [number, number];
 
