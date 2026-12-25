@@ -1,4 +1,5 @@
-import { isMode, type Best, type Mode } from './game';
+import { isMode, loadBest, MODE_IDS, type Best, type Mode } from './game';
+import { regionKeys } from './regions';
 import { loadRun, type DailyRun } from './daily';
 
 /** One finished round, as the Scores screen lists it. */
@@ -47,19 +48,19 @@ export function addToHistory(run: RunEntry) {
   }
 }
 
-/** Every best score kept, from before the history existed too. */
+/**
+ * Every best score kept, from before the history existed too. Bests are only ever saved under a game and a region key
+ * (see saveBest and regionKeys), so read those keys directly: scanning every key in storage costs a second once
+ * other apps on the same origin have filled it.
+ */
 export function allBests(): { mode: Mode; region: string; best: Best }[] {
   const out: { mode: Mode; region: string; best: Best }[] = [];
-  try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const m = localStorage.key(i)?.match(/^pinpoint:best:([^:]+):(.+)$/);
-      if (!m || !isMode(m[1])) continue;
-      const best = JSON.parse(localStorage.getItem(m[0]) ?? 'null');
-      if (best && typeof best.score === 'number' && typeof best.time === 'number') out.push({ mode: m[1], region: m[2], best });
+  const regions = regionKeys();
+  for (const mode of MODE_IDS)
+    for (const region of regions) {
+      const best = loadBest(mode, region);
+      if (best && typeof best.score === 'number' && typeof best.time === 'number') out.push({ mode, region, best });
     }
-  } catch {
-    /* storage unavailable */
-  }
   return out;
 }
 

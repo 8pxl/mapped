@@ -88,6 +88,13 @@ export function parseRegionKey(key: string): RegionDef | null {
   return ids.every(isContinent) ? selectionDef(ids) : null;
 }
 
+/** Every key a ranked round can be saved under: the world, each continent and each mix, as selectionDef names them. */
+export function regionKeys(): string[] {
+  const keys = ['world'];
+  for (let mask = 1; mask < (1 << CONTINENTS.length) - 1; mask++) keys.push(CONTINENTS.filter((_, i) => mask & (1 << i)).map((c) => c.id).join('+'));
+  return keys;
+}
+
 /** The geometry a region's projection gets fitted to: a grid of points over its boxes, or the sphere. */
 export function fitTarget(region: RegionDef): GeoPermissibleObjects {
   if (!region.boxes) return { type: 'Sphere' };
